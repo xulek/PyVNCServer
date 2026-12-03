@@ -640,6 +640,7 @@ class ZlibEncoder:
     def __init__(self, compression_level: int = 1):
         self.compression_level = max(1, min(9, int(compression_level)))
         self._compressor = zlib.compressobj(level=self.compression_level)
+        self._stream_started = False
         self.logger = logging.getLogger(__name__)
 
     def encode(self, pixel_data: PixelData, width: int, height: int,
@@ -654,6 +655,7 @@ class ZlibEncoder:
             self._compressor.compress(pixel_data)
             + self._compressor.flush(zlib.Z_SYNC_FLUSH)
         )
+        self._stream_started = True
         result = struct.pack(">I", len(compressed)) + compressed
         self.logger.debug(
             f"Zlib: {len(pixel_data)} -> {len(compressed)} bytes (level={self.compression_level})"
@@ -661,11 +663,23 @@ class ZlibEncoder:
         return result
 
     def set_compression_level(self, level: int):
-        """Update compression level and reset stream state safely."""
+        """Update compression level before the zlib stream starts.
+
+        The client keeps a single inflate stream for the whole connection and
+        the protocol has no way to signal a stream reset, so the compressor
+        must never be replaced once data has been sent.
+        """
         new_level = max(1, min(9, int(level)))
-        if new_level != self.compression_level:
-            self.compression_level = new_level
-            self._compressor = zlib.compressobj(level=self.compression_level)
+        if new_level == self.compression_level:
+            return
+        if self._stream_started:
+            self.logger.debug(
+                "Zlib: ignoring compression level change %d -> %d after stream start",
+                self.compression_level, new_level,
+            )
+            return
+        self.compression_level = new_level
+        self._compressor = zlib.compressobj(level=self.compression_level)
 
 
 class ZRLEEncoder:
@@ -683,8 +697,9 @@ class ZRLEEncoder:
         Args:
             compression_level: zlib compression level (1-9)
         """
-        self.compression_level = compression_level
+        self.compression_level = max(1, min(9, int(compression_level)))
         self._compressor = zlib.compressobj(level=self.compression_level)
+        self._stream_started = False
         self.logger = logging.getLogger(__name__)
         self.tile_size = 64
         self.fast_raw_unique_threshold = 24
@@ -693,14 +708,26 @@ class ZRLEEncoder:
         self._compression_strategy = zlib.Z_DEFAULT_STRATEGY
 
     def set_compression_level(self, level: int) -> None:
-        """Update compression level and reset stream state only when it actually changes."""
+        """Update compression level before the zlib stream starts.
+
+        RFC 6143 requires a single zlib stream per connection for ZRLE; the
+        client never resets its inflater, so replacing the compressor after
+        data has been sent would make the client fail with Z_DATA_ERROR.
+        """
         new_level = max(1, min(9, int(level)))
-        if new_level != self.compression_level:
-            self.compression_level = new_level
-            self._compressor = zlib.compressobj(
-                level=self.compression_level,
-                strategy=self._compression_strategy,
+        if new_level == self.compression_level:
+            return
+        if self._stream_started:
+            self.logger.debug(
+                "ZRLE: ignoring compression level change %d -> %d after stream start",
+                self.compression_level, new_level,
             )
+            return
+        self.compression_level = new_level
+        self._compressor = zlib.compressobj(
+            level=self.compression_level,
+            strategy=self._compression_strategy,
+        )
 
     def encode(self, pixel_data: PixelData, width: int, height: int,
                bytes_per_pixel: int, pixel_format: dict | None = None) -> EncodedData:
@@ -711,18 +738,15 @@ class ZRLEEncoder:
         3. Compress with a persistent zlib stream
         4. Prepend a 4-byte length header
         """
-        encoded_tiles, tile_stats = self._encode_tiles(pixel_data, width, height, bytes_per_pixel, pixel_format)
-        strategy = self._choose_compression_strategy(tile_stats)
-        if strategy != self._compression_strategy:
-            self._compression_strategy = strategy
-            self._compressor = zlib.compressobj(
-                level=self.compression_level,
-                strategy=self._compression_strategy,
-            )
+        encoded_tiles, _tile_stats = self._encode_tiles(pixel_data, width, height, bytes_per_pixel, pixel_format)
+        # The zlib stream must persist for the whole connection: never
+        # recreate the compressor here (e.g. to switch strategy), otherwise
+        # a fresh zlib header lands mid-stream and the client's inflate fails.
         compressed = (
             self._compressor.compress(encoded_tiles)
             + self._compressor.flush(zlib.Z_SYNC_FLUSH)
         )
+        self._stream_started = True
         self.logger.debug(
             "ZRLE: %d -> %d -> %d bytes",
             len(pixel_data),
@@ -825,15 +849,6 @@ class ZRLEEncoder:
         else:
             stats["rle"] += 1
 
-    def _choose_compression_strategy(self, tile_stats: dict[str, int]) -> int:
-        total = tile_stats.get("total", 0)
-        if total <= 0:
-            return zlib.Z_DEFAULT_STRATEGY
-        raw_ratio = tile_stats.get("raw", 0) / total
-        if raw_ratio >= 0.7:
-            return zlib.Z_HUFFMAN_ONLY
-        return zlib.Z_DEFAULT_STRATEGY
-
     def _extract_tile(self, pixel_data: PixelData, fb_width: int,
                       tile_x: int, tile_y: int, tile_width: int,
                       tile_height: int, bpp: int) -> bytes:
@@ -887,6 +902,13 @@ class ZRLEEncoder:
             if channel_max <= 0:
                 return None
             bits.append(channel_shift + channel_max.bit_length())
+
+        # RFC 6143 7.7.4: CPIXEL is 3 bytes only for 32bpp true-colour
+        # formats with depth <= 24; otherwise it is a full 4-byte pixel.
+        if int(pixel_format.get("depth", 24)) > 24:
+            return None
+        if not int(pixel_format.get("true_colour_flag", 1)):
+            return None
 
         if max(bits) <= 24:
             return 0

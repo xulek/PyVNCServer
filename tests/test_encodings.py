@@ -109,6 +109,42 @@ class TestEncoders(unittest.TestCase):
         decoded = zlib.decompressobj().decompress(result[4:])
         self.assertEqual(decoded, b"\x01\xff\x00\x00")
 
+    def test_zrle_single_zlib_stream_across_rectangles(self):
+        """ZRLE must keep one zlib stream per connection (RFC 6143 7.7.6).
+
+        Regression for issue #14: the compressor was recreated mid-session
+        (strategy/level switch), which made client inflate fail with
+        Z_DATA_ERROR on the next rectangle.
+        """
+        import random
+        rng = random.Random(14)
+        encoder = ZRLEEncoder(compression_level=6)
+        inflater = zlib.decompressobj()
+        noise = bytes(rng.getrandbits(8) for _ in range(128 * 96 * 4))
+        frames = [self.solid_pixels, noise, self.mixed_pixels, noise, self.solid_pixels]
+        sizes = [(8, 8), (128, 96), (8, 8), (128, 96), (8, 8)]
+        for index, (frame, (w, h)) in enumerate(zip(frames, sizes)):
+            if index == 2:
+                encoder.set_compression_level(1)
+            result = encoder.encode(frame, w, h, self.bpp)
+            payload_len = struct.unpack(">I", result[:4])[0]
+            self.assertEqual(payload_len, len(result) - 4)
+            decoded = inflater.decompress(result[4:])
+            self.assertGreater(len(decoded), 0)
+
+    def test_zrle_cpixel_full_width_for_depth_32(self):
+        """32bpp with depth > 24 must use 4-byte CPIXELs."""
+        encoder = ZRLEEncoder(compression_level=6)
+        pixel_format = {
+            'bits_per_pixel': 32, 'depth': 32, 'true_colour_flag': 1,
+            'big_endian_flag': 0, 'red_max': 255, 'green_max': 255,
+            'blue_max': 255, 'red_shift': 16, 'green_shift': 8, 'blue_shift': 0,
+        }
+        result = encoder.encode(self.solid_pixels, self.width, self.height,
+                                self.bpp, pixel_format)
+        decoded = zlib.decompressobj().decompress(result[4:])
+        self.assertEqual(decoded, b"\x01\xff\x00\x00\xff")
+
     def test_zrle_encoder_16bit_pixels(self):
         """ZRLE should work with 16-bit pixel streams (bpp=2)."""
         encoder = ZRLEEncoder(compression_level=6)
